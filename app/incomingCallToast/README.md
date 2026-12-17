@@ -1,4 +1,8 @@
-# Incoming call toast lifecycle
+# Incoming Call Toast
+
+This module displays incoming call alerts and handles accept/decline interactions.
+
+## Lifecycle
 
 The optional call toast loads a local page and queues the newest pending call
 until that page finishes loading. The preload echoes the current call generation
@@ -25,3 +29,5 @@ Run the actual-module and production-handler regressions with:
 Tests include the real IPC security wrapper and preload generation bridge. Real
 OS alerts, calling, device switching, screen sharing and long-running stability
 still need live acceptance on the candidate; synthetic checks do not replace it.
+
+For call-toast and command settings, see the [Configuration Documentation](../../docs-site/docs/configuration.md).
