@@ -452,11 +452,64 @@ function toFiniteNumber(value, fallback = 0) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-// A gone renderer (the Teams PWA) is usually unrecoverable — continuing
-// leaves a blank or unresponsive window, so quit for a clean restart.
+// Bounded renderer recovery state.
+// We allow at most RENDERER_CRASH_MAX_RECOVERIES relaunches within the rolling
+// RENDERER_CRASH_WINDOW_MS before giving up and quitting without relaunch.
+let rendererCrashCount = 0;
+let lastRendererCrashAt = 0;
+const RENDERER_CRASH_MAX_RECOVERIES = 2;
+const RENDERER_CRASH_WINDOW_MS = 60 * 1000;
+
+// Handler for the app-level render-process-gone event (fires for all webContents).
+// We distinguish the main Teams window from helper windows (toast, screen picker)
+// to avoid quitting the whole app when an optional helper crashes.
 function onRenderProcessGone(event, webContents, details) {
-  console.error(`render-process-gone ${JSON.stringify(details)}`);
-  app.quit();
+  const reason = details?.reason ?? 'unknown';
+  console.error('[Teams] render-process-gone', { reason });
+
+  // Intentional renderer exits (navigation, reload-triggered) are not crashes.
+  if (reason === 'clean-exit') return;
+
+  // Identify the main window's webContents so we can distinguish it from helpers.
+  let mainWebContentsId = null;
+  try {
+    const mainWin = mainAppWindow.getWindow();
+    if (mainWin && !mainWin.isDestroyed()) {
+      mainWebContentsId = mainWin.webContents.id;
+    }
+  } catch {
+    // mainAppWindow not ready; fall through to quit path.
+  }
+
+  if (mainWebContentsId !== null && webContents.id !== mainWebContentsId) {
+    // Helper window (call toast, screen picker, etc.) — do NOT quit the app.
+    console.warn('[Teams] Helper window renderer gone; app continues', { reason });
+    return;
+  }
+
+  // Main Teams renderer gone: attempt a bounded relaunch.
+  const now = Date.now();
+  if (now - lastRendererCrashAt > RENDERER_CRASH_WINDOW_MS) {
+    rendererCrashCount = 0;
+  }
+  lastRendererCrashAt = now;
+  rendererCrashCount += 1;
+
+  if (rendererCrashCount > RENDERER_CRASH_MAX_RECOVERIES) {
+    console.error(
+      `[Teams] Main renderer crashed ${rendererCrashCount} times in ` +
+      `${RENDERER_CRASH_WINDOW_MS / 1000}s — crash loop suspected; quitting without relaunch`
+    );
+    app.quit();
+    return;
+  }
+
+  // Relaunch the app. Teams state (including any active call) is not resumed
+  // automatically — the user must rejoin. This is intentional to avoid joining
+  // a stale call that may already have ended.
+  console.warn(`[Teams] Relaunching after main renderer crash (attempt ${rendererCrashCount}/${RENDERER_CRASH_MAX_RECOVERIES})`);
+  app.relaunch();
+  app.exit(0);
 }
 
 function onAppTerminated() {
