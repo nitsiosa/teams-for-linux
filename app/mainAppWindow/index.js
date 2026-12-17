@@ -901,6 +901,17 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
   });
   window.webContents.on('console-message', (event) => {
     maybeScheduleAuthRecovery(event.message, event.sourceId);
+    // Targeted diagnostic: capture LAYOUT_ERROR for root-cause analysis without
+    // hiding errors or logging URLs/session data. The error is Teams-internal and
+    // is not thrown to window.error; this is the only observable path.
+    if (event.message && event.message.includes('LAYOUT_ERROR')) {
+      // Sanitize: strip anything after the first URL-like token (http/https/blob/file)
+      const sanitized = String(event.message).substring(0, 500)
+        .replace(/https?:\/\/\S+/g, '<url>')
+        .replace(/blob:[^\s]+/g, '<blob>')
+        .replace(/file:\/\/[^\s]+/g, '<file>');
+      console.error('[Renderer][LAYOUT_ERROR] Diagnostic capture:', sanitized);
+    }
   });
 
   login.handleLoginDialogTry(window, config.ssoBasicAuthUser, config.ssoBasicAuthPasswordCommand);
