@@ -70,7 +70,12 @@ class BrowserWindowManager {
     }
 
     this.incomingCallToast = new IncomingCallToast((action) => {
-      this.window.webContents.send("incoming-call-action", action);
+      this.performIncomingCallAction(action);
+    }, () => {
+      if (!this.window.isDestroyed()) {
+        this.window.show();
+        this.window.focus();
+      }
     });
 
     return this.window;

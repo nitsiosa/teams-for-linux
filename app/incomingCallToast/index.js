@@ -1,116 +1,187 @@
-const { BrowserWindow, ipcMain } = require('electron');
+const { BrowserWindow, ipcMain, Notification } = require('electron');
 const path = require('node:path');
 const { withPearlLuxeQuery } = require('../_shared/pearlLuxe/mode');
 const { moveWindow } = require('../utils/windowPositioner');
-
-// Valid actions the toast renderer may send back via IPC.
 const VALID_CALL_ACTIONS = new Set(['ACCEPT_AUDIO', 'ACCEPT_VIDEO', 'DECLINE']);
+const READY_TIMEOUT_MS = 5000;
+const RELOAD_WINDOW_MS = 60000;
 
 class IncomingCallToast {
-
-    constructor(actionListener) {
-        // Generation counter: incremented on every show() and hide() so that
-        // any pending 'incoming-call-toast-ready' listener from a previous show()
-        // call can detect it is stale and no-op rather than showing a stale ring.
+    constructor(actionListener, onFallbackClick) {
         this._callGeneration = 0;
-        // Reference to the pending ready listener so we can remove it on hide().
         this._readyListener = null;
+        this._readyTimeout = null;
+        this._hasPendingCall = false;
+        this._pendingData = null;
+        this._isLoaded = false;
+        this._reloadCount = 0;
+        this._reloadWindowStart = 0;
+        this._fallbackNotification = null;
+        this._failureNotifiedGeneration = -1;
+        this._onFallbackClick = onFallbackClick;
 
-        this.toast = new BrowserWindow({
-            alwaysOnTop: true,
-            autoHideMenuBar: true,
-            focusable: true,
-            frame: false,
-            fullscreenable: false,
-            height: 240,
-            width: 350,
-            minimizable: false,
-            movable: false,
-            resizable: false,
-            show: false,
-            skipTaskbar: true,
-            webPreferences: {
-                preload: path.join(__dirname, 'incomingCallToastPreload.js')
-            }
+        // Accept call actions only from this toast and the currently ringing call.
+        this._actionHandler = (event, action, generation) => {
+            if (event?.sender !== this.toast?.webContents || !this._hasPendingCall ||
+                generation !== this._callGeneration || !VALID_CALL_ACTIONS.has(action)) return;
+            this.hide();
+            if (typeof actionListener === 'function') actionListener(action);
+        };
+        // Forward only validated actions for this local toast's current call.
+        ipcMain.on('incoming-call-action', this._actionHandler);
+        this._createWindow();
+    }
+
+    _createWindow() {
+        this._isLoaded = false;
+        const toast = new BrowserWindow({
+            alwaysOnTop: true, autoHideMenuBar: true, focusable: true, frame: false,
+            fullscreenable: false, height: 240, width: 350, minimizable: false,
+            movable: false, resizable: false, show: false, skipTaskbar: true,
+            webPreferences: { preload: path.join(__dirname, 'incomingCallToastPreload.js') }
         });
-        this.toast.loadFile(
-          path.join(__dirname, 'incomingCallToast.html'),
-          withPearlLuxeQuery()
-        );
-
-        // Log page load failures. The toast is optional; a failed load means the
-        // ring won't appear but the main Teams window still handles the call.
-        this.toast.webContents.on('did-fail-load', (_event, errorCode, errorDescription) => {
-            console.warn('[IncomingCallToast] Toast page failed to load', { errorCode, errorDescription });
-            // Cancel any pending ready listener so the stale ring cannot appear later.
+        this.toast = toast;
+        toast.webContents.on('did-start-loading', () => {
+            if (toast !== this.toast) return;
+            this._isLoaded = false;
             this._cancelReadyListener();
+            if (this._hasPendingCall) this._armReadyTimeout();
         });
-
-        // Handle incoming call actions (accept/decline).
-        // Validate the action before forwarding to avoid passing arbitrary strings.
-        ipcMain.on('incoming-call-action', (event, action) => {
-            if (!VALID_CALL_ACTIONS.has(action)) {
-                console.warn('[IncomingCallToast] Invalid action ignored', { type: typeof action });
+        toast.webContents.on('did-finish-load', () => {
+            if (toast !== this.toast || toast.isDestroyed()) return;
+            this._isLoaded = true;
+            if (this._hasPendingCall) this._sendInit();
+        });
+        toast.webContents.on('did-fail-load', (_event, errorCode, _description, _url, isMainFrame) => {
+            if (toast !== this.toast || isMainFrame === false) return;
+            this._isLoaded = false;
+            this._cancelReadyListener();
+            console.warn('[IncomingCallToast] Page load failed', { errorCode });
+            this._showFallback();
+        });
+        toast.webContents.on('render-process-gone', (_event, details) => {
+            if (toast !== this.toast || toast.isDestroyed()) return;
+            this._isLoaded = false;
+            this._cancelReadyListener();
+            if (details?.reason === 'clean-exit') return;
+            const now = Date.now();
+            if (!this._reloadWindowStart || now - this._reloadWindowStart > RELOAD_WINDOW_MS) {
+                this._reloadWindowStart = now;
+                this._reloadCount = 0;
+            }
+            if (++this._reloadCount > 2) {
+                this._showFallback();
                 return;
             }
-            this.hide();
-            if (typeof actionListener === 'function') {
-                actionListener(action);
-            }
+            if (this._hasPendingCall) this._armReadyTimeout();
+            try { toast.webContents.reload(); } catch { this._showFallback(); }
+        });
+        toast.on('closed', () => {
+            if (toast !== this.toast) return;
+            this._isLoaded = false;
+            this._cancelReadyListener();
+        });
+        if (this._hasPendingCall) this._armReadyTimeout();
+        const loading = toast.loadFile(path.join(__dirname, 'incomingCallToast.html'), withPearlLuxeQuery());
+        loading?.catch(() => {
+            if (toast !== this.toast) return;
+            this._isLoaded = false;
+            this._cancelReadyListener();
+            this._showFallback();
         });
     }
 
-    /**
-     * Remove the pending ready listener if one exists. Called before registering
-     * a new one (to avoid accumulation) and on hide/fail.
-     */
     _cancelReadyListener() {
         if (this._readyListener) {
             ipcMain.removeListener('incoming-call-toast-ready', this._readyListener);
             this._readyListener = null;
         }
+        if (this._readyTimeout) {
+            clearTimeout(this._readyTimeout);
+            this._readyTimeout = null;
+        }
     }
 
-    show(data) {
-        if (this.toast.isDestroyed()) {
-            console.warn('[IncomingCallToast] Toast window destroyed; cannot show');
-            return;
-        }
-
-        // Remove any stale ready listener from a previous show() that never fired.
+    _sendInit() {
+        if (!this._hasPendingCall || !this._isLoaded || this.toast.isDestroyed()) return;
         this._cancelReadyListener();
-
-        // Capture the generation so the callback can detect if the call ended
-        // before the renderer finished loading (fast cancel / slow window load).
-        const gen = ++this._callGeneration;
-
-        this._readyListener = () => {
-            this._readyListener = null;
-            // If hide() was called while the renderer was loading, gen will not
-            // match _callGeneration: discard the stale event.
-            if (gen !== this._callGeneration) {
-                console.debug('[IncomingCallToast] Stale ready event discarded (call cancelled)');
-                return;
-            }
+        const generation = this._callGeneration;
+        // A rejected sender or old acknowledgement must not consume the real one.
+        this._readyListener = (event, acknowledgedGeneration) => {
+            if (event?.sender !== this.toast.webContents || acknowledgedGeneration !== generation ||
+                generation !== this._callGeneration || !this._hasPendingCall) return;
+            this._cancelReadyListener();
             if (this.toast.isDestroyed()) return;
+            this._fallbackNotification?.close();
+            this._fallbackNotification = null;
+            this._failureNotifiedGeneration = -1;
             moveWindow(this.toast, 'bottomRight');
             this.toast.show();
         };
-
-        ipcMain.once('incoming-call-toast-ready', this._readyListener);
-        this.toast.webContents.send('incoming-call-toast-init', data);
+        // Ignore readiness from stale calls or any other webContents.
+        ipcMain.on('incoming-call-toast-ready', this._readyListener);
+        this._armReadyTimeout();
+        this.toast.webContents.send('incoming-call-toast-init', {
+            ...this._pendingData, toastGeneration: generation
+        });
     }
 
-    hide() {
-        // Advance the generation to invalidate any pending ready listener.
-        this._callGeneration++;
-        this._cancelReadyListener();
+    _armReadyTimeout() {
+        if (this._readyTimeout) clearTimeout(this._readyTimeout);
+        this._readyTimeout = setTimeout(() => {
+            this._cancelReadyListener();
+            this._showFallback();
+        }, READY_TIMEOUT_MS);
+        this._readyTimeout.unref?.();
+    }
 
-        if (!this.toast.isDestroyed()) {
-            this.toast.hide();
+    _showFallback() {
+        if (!this._hasPendingCall || this._failureNotifiedGeneration === this._callGeneration) return;
+        this._failureNotifiedGeneration = this._callGeneration;
+        if (!Notification?.isSupported?.()) {
+            console.warn('[IncomingCallToast] Native call alert unavailable');
+            return;
+        }
+        const generation = this._callGeneration;
+        try {
+            const notification = new Notification({
+                title: 'Incoming Teams call', body: 'Open Teams to answer this call.'
+            });
+            this._fallbackNotification = notification;
+            notification.on('click', () => {
+                if (this._hasPendingCall && generation === this._callGeneration &&
+                    typeof this._onFallbackClick === 'function') this._onFallbackClick();
+            });
+            notification.show();
+        } catch {
+            this._fallbackNotification = null;
+            console.warn('[IncomingCallToast] Native call alert failed');
         }
     }
 
-}
+    show(data) {
+        this._cancelReadyListener();
+        this._fallbackNotification?.close();
+        this._fallbackNotification = null;
+        this._callGeneration++;
+        this._hasPendingCall = true;
+        this._pendingData = data && typeof data === 'object' ? data : {};
+        if (this.toast.isDestroyed()) {
+            try { this._createWindow(); } catch { this._showFallback(); }
+            return;
+        }
+        if (this._isLoaded) this._sendInit();
+        else this._armReadyTimeout();
+    }
 
+    hide() {
+        this._callGeneration++;
+        this._hasPendingCall = false;
+        this._pendingData = null;
+        this._cancelReadyListener();
+        this._fallbackNotification?.close();
+        this._fallbackNotification = null;
+        if (!this.toast.isDestroyed()) this.toast.hide();
+    }
+}
 module.exports = IncomingCallToast;

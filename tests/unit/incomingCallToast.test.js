@@ -1,269 +1,134 @@
-'use strict';
-// Regression tests for app/incomingCallToast/index.js
-// Covers the toast reliability defects identified in the Dec 2026 audit:
-//   A. Stale ring race: hide() cancels a pending ready listener so a call that
-//      ends before the toast finishes loading does not display a stale ring.
-//   B. Listener accumulation: show() removes any previous pending ready listener
-//      before registering a new one so they don't pile up.
-//   C. Invalid action validation: non-allowlisted actions are rejected.
-//   D. isDestroyed guard: show() is a no-op when the window is destroyed.
-//   E. did-fail-load: a load failure cancels the pending ready listener.
-
-const { describe, it, before, after, beforeEach } = require('node:test');
-const assert = require('node:assert');
-
-const toastModulePath = require.resolve('../../app/incomingCallToast');
-const electronPath = require.resolve('electron');
-const positionerPath = require.resolve('../../app/utils/windowPositioner');
-const pearlPath = require.resolve('../../app/_shared/pearlLuxe/mode');
-
-// ── Shared mock infrastructure ────────────────────────────────────────────────
-
-let ipcListeners;   // { channel -> [fn, ...] }
-let onceFired;      // tracks once-listener invocations
-
-function resetIpc() {
-	ipcListeners = {};
-	onceFired = [];
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
+const vm = require("node:vm");
+const fs = require("node:fs");
+const path = require("node:path");
+const modulePath = require.resolve("../../app/incomingCallToast");
+const electronPath = require.resolve("electron");
+const positionerPath = require.resolve("../../app/utils/windowPositioner");
+const pearlPath = require.resolve("../../app/_shared/pearlLuxe/mode");
+function fixture(t, { loaded = true } = {}) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const keys = [modulePath, electronPath, positionerPath, pearlPath];
+  const previous = new Map(keys.map((key) => [key, require.cache[key]]));
+  const ipc = new EventEmitter(); const windows = []; const notifications = []; const actions = [];
+  ipc.handle = () => {};
+  require("../../app/security/ipcSecurity").installIpcSecurity(ipc);
+  let focused = 0;
+  class Window extends EventEmitter {
+    constructor() {
+      super(); this.destroyed = false; this.shown = 0; this.hidden = 0; this.sent = []; this.reloads = 0;
+      this.webContents = new EventEmitter();
+      this.webContents.send = (...args) => this.sent.push(args);
+      this.webContents.reload = () => { this.reloads++; this.webContents.emit("did-start-loading"); };
+      windows.push(this);
+    }
+    isDestroyed() { return this.destroyed; }
+    show() { this.shown++; }
+    hide() { this.hidden++; }
+    loadFile() {
+      this.webContents.emit("did-start-loading");
+      if (loaded) this.webContents.emit("did-finish-load");
+      return Promise.resolve();
+    }
+  }
+  class NativeNotification extends EventEmitter {
+    static isSupported() { return true; }
+    constructor(options) { super(); this.options = options; this.closed = false; this.shown = false; notifications.push(this); }
+    show() { this.shown = true; }
+    close() { this.closed = true; }
+  }
+  const install = (key, value) => { require.cache[key] = { id: key, filename: key, loaded: true, exports: value }; };
+  install(electronPath, { BrowserWindow: Window, ipcMain: ipc, Notification: NativeNotification });
+  install(positionerPath, { moveWindow() {} });
+  install(pearlPath, { withPearlLuxeQuery: () => ({}) });
+  delete require.cache[modulePath];
+  const IncomingCallToast = require(modulePath);
+  const toast = new IncomingCallToast((action) => actions.push(action), () => { focused++; });
+  t.after(() => {
+    toast.hide(); ipc.removeAllListeners(); t.mock.timers.reset();
+    for (const key of keys) { if (previous.get(key)) require.cache[key] = previous.get(key); else delete require.cache[key]; }
+  });
+  const current = () => windows[windows.length - 1];
+  const generation = () => current().sent[current().sent.length - 1][1].toastGeneration;
+  const ready = (value = generation(), sender = current().webContents) => ipc.emit("incoming-call-toast-ready", { sender }, value);
+  const action = (value, token = generation(), sender = current().webContents) => ipc.emit("incoming-call-action", { sender }, value, token);
+  return { toast, ipc, windows, current, generation, ready, action, notifications, actions, focused: () => focused };
 }
-
-function fireIpcEvent(channel, ...args) {
-	const fns = ipcListeners[channel] || [];
-	// ipcMain.once removes the listener after the first fire; simulate that.
-	for (const fn of [...fns]) {
-		if (fn._once) {
-			ipcListeners[channel] = (ipcListeners[channel] || []).filter(f => f !== fn);
-		}
-		fn(...args);
-		onceFired.push(channel);
-	}
-}
-
-const mockIpcMain = {
-	on(channel, fn) {
-		(ipcListeners[channel] = ipcListeners[channel] || []).push(fn);
-	},
-	once(channel, fn) {
-		fn._once = true;
-		(ipcListeners[channel] = ipcListeners[channel] || []).push(fn);
-	},
-	removeListener(channel, fn) {
-		if (ipcListeners[channel]) {
-			ipcListeners[channel] = ipcListeners[channel].filter(f => f !== fn);
-		}
-	},
-};
-
-let webContentsSent;    // messages sent via webContents.send()
-let loadFailCb;         // did-fail-load callback
-let isDestroyed;        // controls mock BrowserWindow destroyed state
-let windowShown;        // how many times toast BrowserWindow.show() was called
-let windowHidden;       // how many times toast BrowserWindow.hide() was called
-
-function makeMockBrowserWindow() {
-	webContentsSent = [];
-	loadFailCb = null;
-	isDestroyed = false;
-	windowShown = 0;
-	windowHidden = 0;
-
-	return {
-		isDestroyed: () => isDestroyed,
-		show: () => { windowShown++; },
-		hide: () => { windowHidden++; },
-		loadFile: () => {},
-		webContents: {
-			send: (channel, ...args) => webContentsSent.push([channel, ...args]),
-			on: (event, fn) => {
-				if (event === 'did-fail-load') loadFailCb = fn;
-			},
-		},
-	};
-}
-
-function installMocks() {
-	resetIpc();
-
-	require.cache[electronPath] = {
-		id: electronPath, filename: electronPath, loaded: true,
-		exports: {
-			BrowserWindow: function MockBW() { return makeMockBrowserWindow(); },
-			ipcMain: mockIpcMain,
-		},
-	};
-
-	require.cache[positionerPath] = {
-		id: positionerPath, filename: positionerPath, loaded: true,
-		exports: { moveWindow: () => {} },
-	};
-
-	require.cache[pearlPath] = {
-		id: pearlPath, filename: pearlPath, loaded: true,
-		exports: { withPearlLuxeQuery: () => ({}) },
-	};
-
-	delete require.cache[toastModulePath];
-}
-
-function removeMocks() {
-	delete require.cache[electronPath];
-	delete require.cache[positionerPath];
-	delete require.cache[pearlPath];
-	delete require.cache[toastModulePath];
-}
-
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
-describe('IncomingCallToast — stale ring race (A)', () => {
-	before(installMocks);
-	after(removeMocks);
-	beforeEach(resetIpc);
-
-	it('A1: a cancel before ready does not show the toast', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Alice' });
-		// Before the toast renderer signals ready, the call ends.
-		toast.hide();
-		// Now the renderer signals ready (late).
-		fireIpcEvent('incoming-call-toast-ready');
-
-		assert.strictEqual(windowShown, 0, 'stale ready must not show the toast');
-	});
-
-	it('A2: a ready that arrives after a valid show DOES display the toast', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Bob' });
-		fireIpcEvent('incoming-call-toast-ready');
-
-		assert.strictEqual(windowShown, 1, 'valid ready should show the toast');
-	});
-
-	it('A3: hide after show cancels the ready listener (no listener left)', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Carol' });
-		toast.hide();
-
-		const remaining = (ipcListeners['incoming-call-toast-ready'] || []).length;
-		assert.strictEqual(remaining, 0, 'hide() must remove the pending ready listener');
-	});
+test("cancel before ready cannot display an ended call", (t) => {
+  const f = fixture(t); f.toast.show({ caller: "Synthetic" }); const gen = f.generation(); f.toast.hide(); f.ready(gen);
+  assert.equal(f.current().shown, 0); assert.equal(f.ipc.listenerCount("incoming-call-toast-ready"), 0);
 });
-
-describe('IncomingCallToast — listener accumulation (B)', () => {
-	before(installMocks);
-	after(removeMocks);
-	beforeEach(resetIpc);
-
-	it('B1: multiple show() calls leave at most one ready listener', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Dave' });
-		toast.show({ caller: 'Eve' });
-		toast.show({ caller: 'Frank' });
-
-		const count = (ipcListeners['incoming-call-toast-ready'] || []).length;
-		assert.strictEqual(count, 1, 'only one ready listener should be active');
-	});
-
-	it('B2: only the most-recent show() call takes effect when ready fires', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Grace' }); // gen 1
-		toast.show({ caller: 'Heidi' }); // gen 2 — supersedes gen 1
-
-		fireIpcEvent('incoming-call-toast-ready');
-
-		// The most recent show should display (gen 2 matches _callGeneration).
-		assert.strictEqual(windowShown, 1);
-	});
+test("valid current acknowledgement shows exactly once", (t) => {
+  const f = fixture(t); f.toast.show({}); f.ready(); f.ready(); assert.equal(f.current().shown, 1);
 });
-
-describe('IncomingCallToast — action validation (C)', () => {
-	before(installMocks);
-	after(removeMocks);
-	beforeEach(resetIpc);
-
-	it('C1: valid actions are forwarded to the actionListener', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const received = [];
-		new IncomingCallToast((action) => received.push(action));
-
-		// ipcMain handlers receive (event, payload) — pass a fake event object.
-		fireIpcEvent('incoming-call-action', {}, 'ACCEPT_AUDIO');
-		fireIpcEvent('incoming-call-action', {}, 'ACCEPT_VIDEO');
-		fireIpcEvent('incoming-call-action', {}, 'DECLINE');
-
-		assert.deepStrictEqual(received, ['ACCEPT_AUDIO', 'ACCEPT_VIDEO', 'DECLINE']);
-	});
-
-	it('C2: invalid actions are rejected and actionListener is not called', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const received = [];
-		new IncomingCallToast((action) => received.push(action));
-
-		// Pass fake event object + invalid action payload.
-		fireIpcEvent('incoming-call-action', {}, 'HACK');
-		fireIpcEvent('incoming-call-action', {}, '');
-		fireIpcEvent('incoming-call-action', {}, null);
-		fireIpcEvent('incoming-call-action', {}, { action: 'ACCEPT_AUDIO' });
-
-		assert.deepStrictEqual(received, [], 'no invalid action must reach actionListener');
-	});
+test("spoofed sender cannot consume the real ready acknowledgement", (t) => {
+  const f = fixture(t); f.toast.show({}); f.ready(f.generation(), {}); assert.equal(f.current().shown, 0);
+  f.ready(); assert.equal(f.current().shown, 1);
 });
-
-describe('IncomingCallToast — isDestroyed guard (D)', () => {
-	before(installMocks);
-	after(removeMocks);
-	beforeEach(resetIpc);
-
-	it('D1: show() is a no-op when the window is already destroyed', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		isDestroyed = true;
-		toast.show({ caller: 'Ivan' });
-
-		const count = (ipcListeners['incoming-call-toast-ready'] || []).length;
-		assert.strictEqual(count, 0, 'show() on a destroyed window must not register a listener');
-		assert.strictEqual(webContentsSent.length, 0);
-	});
-
-	it('D2: hide() does not throw and does not call BrowserWindow.hide() when the window is destroyed', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		isDestroyed = true;
-		assert.doesNotThrow(() => toast.hide());
-		// The mock BrowserWindow.hide() increments windowHidden.
-		// When isDestroyed() returns true, IncomingCallToast.hide() must skip it.
-		assert.strictEqual(windowHidden, 0, 'BrowserWindow.hide() must not be called on a destroyed window');
-	});
+test("late acknowledgement from a previous call cannot show a later one", (t) => {
+  const f = fixture(t); f.toast.show({}); const old = f.generation(); f.toast.show({});
+  f.ready(old); assert.equal(f.current().shown, 0); f.ready(); assert.equal(f.current().shown, 1);
+  assert.equal(f.ipc.listenerCount("incoming-call-toast-ready"), 0);
 });
-
-describe('IncomingCallToast — did-fail-load fallback (E)', () => {
-	before(installMocks);
-	after(removeMocks);
-	beforeEach(resetIpc);
-
-	it('E1: a did-fail-load cancels the pending ready listener', () => {
-		const IncomingCallToast = require(toastModulePath);
-		const toast = new IncomingCallToast(() => {});
-
-		toast.show({ caller: 'Judy' });
-		assert.ok(loadFailCb, 'did-fail-load callback should have been registered');
-
-		// Simulate the toast page failing to load.
-		loadFailCb(null, -6, 'ERR_FAILED');
-
-		// Now the toast-ready fires: it must be a no-op.
-		fireIpcEvent('incoming-call-toast-ready');
-		assert.strictEqual(windowShown, 0, 'toast must not appear after a failed load');
-	});
+test("repeated show keeps one ready listener", (t) => {
+  const f = fixture(t); for (let i = 0; i < 20; i++) f.toast.show({});
+  assert.equal(f.ipc.listenerCount("incoming-call-toast-ready"), 1);
+});
+test("init waits for the page and only the newest pending call is sent", (t) => {
+  const f = fixture(t, { loaded: false }); f.toast.show({ text: "old" }); f.toast.show({ text: "new" });
+  assert.equal(f.current().sent.length, 0); f.current().webContents.emit("did-finish-load");
+  assert.equal(f.current().sent.length, 1); assert.equal(f.current().sent[0][1].text, "new"); f.ready(); assert.equal(f.current().shown, 1);
+});
+test("cancel while page loads leaves no init or alert", (t) => {
+  const f = fixture(t, { loaded: false }); f.toast.show({}); f.toast.hide();
+  f.current().webContents.emit("did-finish-load"); t.mock.timers.tick(6000);
+  assert.equal(f.current().sent.length, 0); assert.equal(f.notifications.length, 0);
+});
+test("only current valid actions from the local toast are forwarded", (t) => {
+  const f = fixture(t);
+  for (const value of ["ACCEPT_AUDIO", "ACCEPT_VIDEO", "DECLINE"]) {
+    f.toast.show({}); f.action("INVALID"); f.action(value, f.generation(), {});
+    f.action(value); f.action(value); // second action belongs to an ended toast lifecycle
+  }
+  assert.deepEqual(f.actions, ["ACCEPT_AUDIO", "ACCEPT_VIDEO", "DECLINE"]);
+});
+test("stale call action cannot act on a new call", (t) => {
+  const f = fixture(t); f.toast.show({}); const old = f.generation(); f.toast.show({}); f.action("DECLINE", old);
+  assert.deepEqual(f.actions, []); f.action("ACCEPT_AUDIO"); assert.deepEqual(f.actions, ["ACCEPT_AUDIO"]);
+});
+test("a dead toast renderer reloads without terminating the main app", (t) => {
+  const f = fixture(t); f.toast.show({}); f.current().webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  assert.equal(f.current().reloads, 1); const count = f.current().sent.length;
+  f.current().webContents.emit("did-finish-load"); assert.equal(f.current().sent.length, count + 1); f.ready();
+  assert.equal(f.current().shown, 1);
+});
+test("toast crash loop stops and produces one privacy-safe fallback alert", (t) => {
+  const f = fixture(t); f.toast.show({ caller: "private", text: "private" });
+  for (let i = 0; i < 3; i++) f.current().webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  assert.equal(f.current().reloads, 2); assert.equal(f.notifications.length, 1);
+  assert.ok(!JSON.stringify(f.notifications[0].options).includes("private"));
+  f.notifications[0].emit("click"); assert.equal(f.focused(), 1);
+  f.toast.hide(); assert.equal(f.notifications[0].closed, true);
+  f.notifications[0].emit("click"); assert.equal(f.focused(), 1);
+});
+test("load failure or missing ready emits a fallback, then cancel clears it", (t) => {
+  const f = fixture(t, { loaded: false }); f.toast.show({}); t.mock.timers.tick(5000);
+  assert.equal(f.notifications.length, 1); f.current().webContents.emit("did-fail-load", {}, -6, "ERR_FAILED", "", true);
+  assert.equal(f.notifications.length, 1); f.toast.hide(); assert.equal(f.notifications[0].closed, true);
+});
+test("destroyed toast is recreated on the next call", (t) => {
+  const f = fixture(t); f.current().destroyed = true; f.toast.show({});
+  assert.equal(f.windows.length, 2); f.ready(); assert.equal(f.current().shown, 1);
+});
+test("preload echoes call generations for readiness and user actions", () => {
+  const handlers = {}; const sent = []; let api;
+  const preload = fs.readFileSync(path.join(__dirname, "../../app/incomingCallToast/incomingCallToastPreload.js"), "utf8");
+  vm.runInNewContext(preload, { require: () => ({ contextBridge: { exposeInMainWorld: (_name, value) => { api = value; } },
+    ipcRenderer: { on: (name, callback) => { handlers[name] = callback; }, send: (...args) => sent.push(args) } }) });
+  api.onIncomingCallToastInit(() => {}); handlers["incoming-call-toast-init"]({}, { toastGeneration: 8 });
+  api.sendIncomingCallAction("DECLINE");
+  assert.deepEqual(sent, [["incoming-call-toast-ready", 8], ["incoming-call-action", "DECLINE", 8]]);
 });

@@ -512,7 +512,14 @@ function onRenderProcessGone(event, webContents, details) {
     // mainAppWindow not ready yet; treat as main renderer.
   }
 
-  if (mainWebContentsId !== null && webContents.id !== mainWebContentsId) {
+  // Profile views are primary Teams surfaces even when they are not selected.
+  let isProfileRenderer = false;
+  try {
+    isProfileRenderer = profileViewManager?.isPrimaryProfileSurface({ sender: webContents }) === true;
+  } catch {
+    console.warn('[Teams] Profile renderer classification unavailable');
+  }
+  if (mainWebContentsId !== null && webContents.id !== mainWebContentsId && !isProfileRenderer) {
     // Helper window (call toast, screen picker, etc.) — do NOT quit the app.
     console.warn('[Teams] Helper window renderer gone; app continues', { reason });
     return;
