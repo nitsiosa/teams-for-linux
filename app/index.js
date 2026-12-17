@@ -452,13 +452,44 @@ function toFiniteNumber(value, fallback = 0) {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-// Bounded renderer recovery state.
-// We allow at most RENDERER_CRASH_MAX_RECOVERIES relaunches within the rolling
-// RENDERER_CRASH_WINDOW_MS before giving up and quitting without relaunch.
-let rendererCrashCount = 0;
-let lastRendererCrashAt = 0;
+// ── Renderer crash budget ─────────────────────────────────────────────────────
+// The budget MUST survive app.relaunch() which starts a fresh OS process with
+// a blank in-memory counter.  We pass the count and the window-start timestamp
+// forward as argv markers so each new generation reads them on startup and can
+// correctly detect a crash loop spanning multiple process lifetimes.
+//
+// The rolling window resets when RENDERER_CRASH_WINDOW_MS ms have elapsed since
+// the first crash in the current run.  An expired window means the user has been
+// stable for a full minute so we give the full budget again.
 const RENDERER_CRASH_MAX_RECOVERIES = 2;
 const RENDERER_CRASH_WINDOW_MS = 60 * 1000;
+const RC_COUNT_ARGV = '--renderer-crash-count=';
+const RC_WINDOW_ARGV = '--renderer-crash-window-start=';
+
+/**
+ * Read the crash-budget markers written by the previous process generation into
+ * argv.  Returns { count, windowStart } or { count:0, windowStart:0 } if absent
+ * or expired.
+ */
+function readRelaunchCrashBudget() {
+  const argv = process.argv.slice(1);
+  const countArg = argv.find(a => a.startsWith(RC_COUNT_ARGV));
+  const windowArg = argv.find(a => a.startsWith(RC_WINDOW_ARGV));
+  const count = countArg ? parseInt(countArg.slice(RC_COUNT_ARGV.length), 10) : 0;
+  const windowStart = windowArg ? parseInt(windowArg.slice(RC_WINDOW_ARGV.length), 10) : 0;
+  if (!Number.isFinite(count) || !Number.isFinite(windowStart) || count < 0 || windowStart < 0) {
+    return { count: 0, windowStart: 0 };
+  }
+  // If the window from the previous generation has expired, treat as a fresh start.
+  if (windowStart > 0 && Date.now() - windowStart > RENDERER_CRASH_WINDOW_MS) {
+    return { count: 0, windowStart: 0 };
+  }
+  return { count, windowStart };
+}
+
+const _priorBudget = readRelaunchCrashBudget();
+let rendererCrashCount = _priorBudget.count;
+let rendererCrashWindowStart = _priorBudget.windowStart;
 
 // Handler for the app-level render-process-gone event (fires for all webContents).
 // We distinguish the main Teams window from helper windows (toast, screen picker)
@@ -478,7 +509,7 @@ function onRenderProcessGone(event, webContents, details) {
       mainWebContentsId = mainWin.webContents.id;
     }
   } catch {
-    // mainAppWindow not ready; fall through to quit path.
+    // mainAppWindow not ready yet; treat as main renderer.
   }
 
   if (mainWebContentsId !== null && webContents.id !== mainWebContentsId) {
@@ -487,28 +518,38 @@ function onRenderProcessGone(event, webContents, details) {
     return;
   }
 
-  // Main Teams renderer gone: attempt a bounded relaunch.
+  // Rolling window: if the existing window has expired, reset and start fresh.
   const now = Date.now();
-  if (now - lastRendererCrashAt > RENDERER_CRASH_WINDOW_MS) {
+  if (rendererCrashWindowStart > 0 && now - rendererCrashWindowStart > RENDERER_CRASH_WINDOW_MS) {
     rendererCrashCount = 0;
+    rendererCrashWindowStart = 0;
   }
-  lastRendererCrashAt = now;
+  if (rendererCrashWindowStart === 0) rendererCrashWindowStart = now;
   rendererCrashCount += 1;
 
   if (rendererCrashCount > RENDERER_CRASH_MAX_RECOVERIES) {
     console.error(
-      `[Teams] Main renderer crashed ${rendererCrashCount} times in ` +
-      `${RENDERER_CRASH_WINDOW_MS / 1000}s — crash loop suspected; quitting without relaunch`
+      `[Teams] Main renderer crashed ${rendererCrashCount} times within the crash window — ` +
+      'crash loop suspected; quitting without relaunch'
     );
     app.quit();
     return;
   }
 
-  // Relaunch the app. Teams state (including any active call) is not resumed
-  // automatically — the user must rejoin. This is intentional to avoid joining
-  // a stale call that may already have ended.
+  // Relaunch, forwarding the crash budget so the next process generation can
+  // honour the cumulative limit even though it starts with fresh process memory.
+  // Teams call state is not resumed — the user must rejoin intentionally.
   console.warn(`[Teams] Relaunching after main renderer crash (attempt ${rendererCrashCount}/${RENDERER_CRASH_MAX_RECOVERIES})`);
-  app.relaunch();
+  const baseArgs = process.argv.slice(1).filter(
+    a => !a.startsWith(RC_COUNT_ARGV) && !a.startsWith(RC_WINDOW_ARGV)
+  );
+  app.relaunch({
+    args: [
+      ...baseArgs,
+      `${RC_COUNT_ARGV}${rendererCrashCount}`,
+      `${RC_WINDOW_ARGV}${rendererCrashWindowStart}`,
+    ]
+  });
   app.exit(0);
 }
 

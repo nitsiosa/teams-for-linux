@@ -11,7 +11,6 @@
 
 const { describe, it, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert');
-const path = require('path');
 
 const toastModulePath = require.resolve('../../app/incomingCallToast');
 const electronPath = require.resolve('electron');
@@ -58,8 +57,8 @@ const mockIpcMain = {
 let webContentsSent;    // messages sent via webContents.send()
 let loadFailCb;         // did-fail-load callback
 let isDestroyed;        // controls mock BrowserWindow destroyed state
-let windowShown;        // how many times toast.show() was called
-let windowHidden;       // how many times toast.hide() was called
+let windowShown;        // how many times toast BrowserWindow.show() was called
+let windowHidden;       // how many times toast BrowserWindow.hide() was called
 
 function makeMockBrowserWindow() {
 	webContentsSent = [];
@@ -236,12 +235,15 @@ describe('IncomingCallToast — isDestroyed guard (D)', () => {
 		assert.strictEqual(webContentsSent.length, 0);
 	});
 
-	it('D2: hide() does not throw when the window is destroyed', () => {
+	it('D2: hide() does not throw and does not call BrowserWindow.hide() when the window is destroyed', () => {
 		const IncomingCallToast = require(toastModulePath);
 		const toast = new IncomingCallToast(() => {});
 
 		isDestroyed = true;
 		assert.doesNotThrow(() => toast.hide());
+		// The mock BrowserWindow.hide() increments windowHidden.
+		// When isDestroyed() returns true, IncomingCallToast.hide() must skip it.
+		assert.strictEqual(windowHidden, 0, 'BrowserWindow.hide() must not be called on a destroyed window');
 	});
 });
 
