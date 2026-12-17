@@ -905,11 +905,15 @@ exports.onAppReady = async function onAppReady(configGroup, customBackground, sh
     // hiding errors or logging URLs/session data. The error is Teams-internal and
     // is not thrown to window.error; this is the only observable path.
     if (event.message && event.message.includes('LAYOUT_ERROR')) {
-      // Sanitize: strip anything after the first URL-like token (http/https/blob/file)
-      const sanitized = String(event.message).substring(0, 500)
+      // Sanitize first (replace URL tokens, keeping function/component names),
+      // then truncate. Sanitizing before truncating avoids leaving a cut URL
+      // scheme prefix at the boundary. 3000 chars captures the React component
+      // subtree that follows the JS stack frames in Teams' error boundary output.
+      const sanitized = String(event.message)
         .replace(/https?:\/\/\S+/g, '<url>')
         .replace(/blob:[^\s]+/g, '<blob>')
-        .replace(/file:\/\/[^\s]+/g, '<file>');
+        .replace(/file:\/\/[^\s]+/g, '<file>')
+        .substring(0, 3000);
       console.error('[Renderer][LAYOUT_ERROR] Diagnostic capture:', sanitized);
     }
   });
