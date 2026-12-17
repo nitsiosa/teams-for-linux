@@ -10,7 +10,7 @@ const electronPath = require.resolve("electron");
 const positionerPath = require.resolve("../../app/utils/windowPositioner");
 const pearlPath = require.resolve("../../app/_shared/pearlLuxe/mode");
 function fixture(t, { loaded = true } = {}) {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 100000 });
   const keys = [modulePath, electronPath, positionerPath, pearlPath];
   const previous = new Map(keys.map((key) => [key, require.cache[key]]));
   const ipc = new EventEmitter(); const windows = []; const notifications = []; const actions = [];
@@ -21,6 +21,12 @@ function fixture(t, { loaded = true } = {}) {
     constructor() {
       super(); this.destroyed = false; this.shown = 0; this.hidden = 0; this.sent = []; this.reloads = 0;
       this.webContents = new EventEmitter();
+      this.loading = false;
+      this.webContents.isLoading = () => this.loading;
+      this.webContents.on("did-start-loading", () => { this.loading = true; });
+      this.webContents.on("did-finish-load", () => { this.loading = false; });
+      this.webContents.on("did-fail-load", () => { this.loading = false; });
+      this.webContents.on("render-process-gone", () => { this.loading = false; });
       this.webContents.send = (...args) => this.sent.push(args);
       this.webContents.reload = () => { this.reloads++; this.webContents.emit("did-start-loading"); };
       windows.push(this);
@@ -131,4 +137,19 @@ test("preload echoes call generations for readiness and user actions", () => {
   api.onIncomingCallToastInit(() => {}); handlers["incoming-call-toast-init"]({}, { toastGeneration: 8 });
   api.sendIncomingCallAction("DECLINE");
   assert.deepEqual(sent, [["incoming-call-toast-ready", 8], ["incoming-call-action", "DECLINE", 8]]);
+});
+
+
+test("later call retries a capped helper after cooldown without an aborted-load alert", (t) => {
+  const f = fixture(t); f.toast.show({});
+  for (let i = 0; i < 3; i++) f.current().webContents.emit("render-process-gone", {}, { reason: "crashed" });
+  assert.equal(f.current().reloads, 2);
+  t.mock.timers.tick(61000);
+  f.toast.show({});
+  assert.equal(f.current().reloads, 3, "new call may retry after the existing budget expires");
+  const fallbackCount = f.notifications.length;
+  f.current().webContents.emit("did-fail-load", {}, -3, "ERR_ABORTED", "", true);
+  assert.equal(f.notifications.length, fallbackCount, "aborted loads must not alert");
+  f.current().webContents.emit("did-finish-load"); f.ready();
+  assert.equal(f.current().shown, 1);
 });

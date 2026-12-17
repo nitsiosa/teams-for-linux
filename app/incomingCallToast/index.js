@@ -53,7 +53,7 @@ class IncomingCallToast {
             if (this._hasPendingCall) this._sendInit();
         });
         toast.webContents.on('did-fail-load', (_event, errorCode, _description, _url, isMainFrame) => {
-            if (toast !== this.toast || isMainFrame === false) return;
+            if (toast !== this.toast || isMainFrame === false || errorCode === -3) return;
             this._isLoaded = false;
             this._cancelReadyListener();
             console.warn('[IncomingCallToast] Page load failed', { errorCode });
@@ -83,8 +83,8 @@ class IncomingCallToast {
         });
         if (this._hasPendingCall) this._armReadyTimeout();
         const loading = toast.loadFile(path.join(__dirname, 'incomingCallToast.html'), withPearlLuxeQuery());
-        loading?.catch(() => {
-            if (toast !== this.toast) return;
+        loading?.catch((error) => {
+            if (toast !== this.toast || error?.code === 'ERR_ABORTED' || error?.errno === -3) return;
             this._isLoaded = false;
             this._cancelReadyListener();
             this._showFallback();
@@ -169,6 +169,14 @@ class IncomingCallToast {
         if (this.toast.isDestroyed()) {
             try { this._createWindow(); } catch { this._showFallback(); }
             return;
+        }
+        // A later call may retry a failed helper after its crash budget cools down.
+        // Never interrupt a load already in flight or reset the budget per call.
+        if (!this._isLoaded && !this.toast.webContents.isLoading() &&
+            Date.now() - this._reloadWindowStart > RELOAD_WINDOW_MS) {
+            this._reloadWindowStart = Date.now();
+            this._reloadCount = 1;
+            try { this.toast.webContents.reload(); } catch { this._showFallback(); }
         }
         if (this._isLoaded) this._sendInit();
         else this._armReadyTimeout();

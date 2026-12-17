@@ -10,7 +10,7 @@ A lost toast renderer receives at most two reload attempts in a 60-second window
 A failed load, missing acknowledgement after five seconds, or exhausted recovery
 budget can show a generic native call notification. Clicking it raises the main
 window; it does not accept the call. Ending the call closes the fallback and makes
-late clicks inert. A destroyed toast window is recreated for a later call. Call
+late clicks inert. A destroyed toast window is recreated for a later call. A later call can retry a failed helper after its recovery window expires; an in-flight load is preserved. Call
 actions use the existing manager dispatch to the originating call webContents.
 
 The app's primary-renderer restart budget is forwarded through private argv
