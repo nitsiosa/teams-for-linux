@@ -74,6 +74,14 @@ function createDocumentPictureInPicture(win, frameName) {
     },
 
     async requestWindow(options = {}) {
+      // Diagnostic: log call timing relative to when LAYOUT_ERROR is observed.
+      // This helps determine whether PiP open races with layout initialisation.
+      console.info(`${LOG_PREFIX} requestWindow called`, {
+        at: Date.now(),
+        hasExisting: isOpen(),
+        optionsWidth: typeof options?.width,
+        optionsHeight: typeof options?.height,
+      });
       // Spec: a new request replaces the existing PiP window.
       if (isOpen()) {
         current.close();
