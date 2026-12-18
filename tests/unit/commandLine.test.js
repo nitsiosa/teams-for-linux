@@ -58,7 +58,13 @@ function switchesBeforeConfigLoad(platform, existingDisableFeatures) {
   const warnings = [];
   const hasDisableFeatures = existingDisableFeatures !== undefined;
   const originalWarn = console.warn;
-  console.warn = (...args) => warnings.push(args.map(String).join(' '));
+  const originalInfo = console.info;
+  // Capture both channels so tests that assert on diagnostic messages keep
+  // working after the disable-features advisories were downgraded from
+  // console.warn to console.info (audit T-06).
+  const capture = (...args) => warnings.push(args.map(String).join(' '));
+  console.warn = capture;
+  console.info = capture;
 
   const app = {
     commandLine: {
@@ -88,6 +94,7 @@ function switchesBeforeConfigLoad(platform, existingDisableFeatures) {
     return { switches, warnings };
   } finally {
     console.warn = originalWarn;
+    console.info = originalInfo;
   }
 }
 
