@@ -974,6 +974,11 @@ exports.onProfileDidFrameFinishLoad = onDidFrameFinishLoad;
 exports.setTitleOverride = setTitleOverride;
 exports.setProfileViewManager = function setProfileViewManager(manager) {
   profileViewManagerRef = manager;
+  // T-08: forward to BrowserWindowManager so the incoming-call fallback can
+  // resolve the originating profile and route the user to the correct view.
+  if (browserWindowManager && typeof browserWindowManager.setProfileViewManager === 'function') {
+    browserWindowManager.setProfileViewManager(manager);
+  }
 };
 
 exports.setQuickChatManager = function (quickChatManager) {

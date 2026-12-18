@@ -25,6 +25,11 @@ class BrowserWindowManager {
     this.iconChooser = properties.iconChooser;
     // Optional: only the startup clear reads it.
     this.profilesManager = properties.profilesManager ?? null;
+    // T-08: wired AFTER construction via setProfileViewManager because
+    // ProfileViewManager is built after BrowserWindowManager and consumes
+    // the window instance BrowserWindowManager creates. Null is the
+    // single-account default and every read must tolerate it.
+    this.profileViewManager = null;
     this.isOnCall = false;
     this.blockerId = null;
     this.window = null;
@@ -32,6 +37,17 @@ class BrowserWindowManager {
     this.incomingCallToast = null;
     this.hasIncomingCall = false;
     this.incomingCallWebContents = null;
+  }
+
+  /**
+   * T-08: late-bind the ProfileViewManager so incoming-call routing can
+   * resolve the originating account from an IPC sender's webContents.
+   * No-op (routing uses the root window) when multiAccount is disabled
+   * or the manager is otherwise unavailable.
+   * @param {import("./profileViewManager")|null} profileViewManager
+   */
+  setProfileViewManager(profileViewManager) {
+    this.profileViewManager = profileViewManager ?? null;
   }
 
   /**
@@ -71,12 +87,7 @@ class BrowserWindowManager {
 
     this.incomingCallToast = new IncomingCallToast((action) => {
       this.performIncomingCallAction(action);
-    }, () => {
-      if (!this.window.isDestroyed()) {
-        this.window.show();
-        this.window.focus();
-      }
-    });
+    }, (meta) => this.handleIncomingCallFallbackClick(meta));
 
     return this.window;
   }
@@ -220,10 +231,65 @@ class BrowserWindowManager {
     return trimmed.replaceAll(/[^\p{L}\p{N}\p{M}\p{Zs}\p{P}]/gu, '');
   }
 
+  /**
+   * T-08: resolve the profile id that owns a given IPC sender's webContents.
+   * Returns null when multiAccount is disabled, when no manager is wired,
+   * or when the sender does not belong to any known profile view (e.g. a
+   * popup or dialog). Null means "unattributed" — callers must fall back
+   * to root-window behaviour, never silently drop the event.
+   * @param {Electron.WebContents|null} webContents
+   * @returns {string|null}
+   */
+  resolveOriginatingProfileId(webContents) {
+    if (!webContents || !this.profileViewManager) return null;
+    try {
+      return this.profileViewManager.resolveProfileId(webContents) ?? null;
+    } catch (error) {
+      console.warn('[IncomingCall] Failed to resolve originating profile', { message: error?.message });
+      return null;
+    }
+  }
+
+  /**
+   * T-08: when the fallback notification is clicked, focus the originating
+   * profile's view before showing the root window. Falls through to the
+   * legacy "show + focus root window" path if multiAccount is off, the
+   * originating profile can't be resolved, or the switch itself fails.
+   * @param {{originatingProfileId?: string|null}} [meta]
+   */
+  handleIncomingCallFallbackClick(meta) {
+    const focusRoot = () => {
+      if (this.window && !this.window.isDestroyed()) {
+        this.window.show();
+        this.window.focus();
+      }
+    };
+    const profileId = meta?.originatingProfileId ?? null;
+    const canSwitch = profileId
+      && this.config?.multiAccount?.enabled
+      && this.profilesManager
+      && typeof this.profilesManager.switch === 'function';
+    if (!canSwitch) {
+      focusRoot();
+      return;
+    }
+    Promise.resolve()
+      .then(() => this.profilesManager.switch(profileId))
+      .catch((error) => {
+        console.warn('[IncomingCall] Failed to switch to originating profile', {
+          message: error?.message,
+        });
+      })
+      .finally(focusRoot);
+  }
+
   assignOnIncomingCallCreatedHandler() {
     return async (e, data) => {
       this.hasIncomingCall = true;
       this.incomingCallWebContents = e?.sender ?? null;
+      // T-08: capture originating profile at call-creation time. A later
+      // profile switch must not retarget the toast's fallback click.
+      const originatingProfileId = this.resolveOriginatingProfileId(this.incomingCallWebContents);
       if (this.config.incomingCallCommand) {
         this.handleOnIncomingCallEnded();
         const commandArgs = [
@@ -242,7 +308,7 @@ class BrowserWindowManager {
         });
       }
       if (this.config.enableIncomingCallToast) {
-        this.incomingCallToast.show(data);
+        this.incomingCallToast.show(data, { originatingProfileId });
       }
       app.emit('teams-incoming-call-started', data?.details);
     };

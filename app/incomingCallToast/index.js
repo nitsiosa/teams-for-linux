@@ -13,6 +13,11 @@ class IncomingCallToast {
         this._readyTimeout = null;
         this._hasPendingCall = false;
         this._pendingData = null;
+        // T-08: per-call originating-profile metadata so a fallback-notification
+        // click can focus the SAME account view that received the call. Empty
+        // object (not null) when multiAccount is disabled, so downstream
+        // consumers do not need to null-check every access.
+        this._pendingCallMeta = {};
         this._isLoaded = false;
         this._reloadCount = 0;
         this._reloadWindowStart = 0;
@@ -148,9 +153,13 @@ class IncomingCallToast {
                 title: 'Incoming Teams call', body: 'Open Teams to answer this call.'
             });
             this._fallbackNotification = notification;
+            // T-08: pass the ORIGINATING-call metadata so multi-account callers
+            // route to the right profile view. Snapshot at notification creation
+            // time so a later overriding call can't repoint the click.
+            const meta = this._pendingCallMeta;
             notification.on('click', () => {
                 if (this._hasPendingCall && generation === this._callGeneration &&
-                    typeof this._onFallbackClick === 'function') this._onFallbackClick();
+                    typeof this._onFallbackClick === 'function') this._onFallbackClick(meta);
             });
             notification.show();
         } catch {
@@ -159,13 +168,17 @@ class IncomingCallToast {
         }
     }
 
-    show(data) {
+    show(data, meta) {
         this._cancelReadyListener();
         this._fallbackNotification?.close();
         this._fallbackNotification = null;
         this._callGeneration++;
         this._hasPendingCall = true;
         this._pendingData = data && typeof data === 'object' ? data : {};
+        // T-08: metadata is callback-only, never forwarded to the renderer
+        // (payload still goes through `incoming-call-toast-init` unchanged),
+        // so no renderer-side IPC validation or preload churn is required.
+        this._pendingCallMeta = meta && typeof meta === 'object' ? meta : {};
         if (this.toast.isDestroyed()) {
             try { this._createWindow(); } catch { this._showFallback(); }
             return;
@@ -186,6 +199,7 @@ class IncomingCallToast {
         this._callGeneration++;
         this._hasPendingCall = false;
         this._pendingData = null;
+        this._pendingCallMeta = {};
         this._cancelReadyListener();
         this._fallbackNotification?.close();
         this._fallbackNotification = null;
