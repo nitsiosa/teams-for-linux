@@ -52,7 +52,8 @@ function fixture(t, { loaded = true } = {}) {
   install(pearlPath, { withPearlLuxeQuery: () => ({}) });
   delete require.cache[modulePath];
   const IncomingCallToast = require(modulePath);
-  const toast = new IncomingCallToast((action) => actions.push(action), () => { focused++; });
+  const fallbackMetas = [];
+  const toast = new IncomingCallToast((action) => actions.push(action), (meta) => { focused++; fallbackMetas.push(meta); });
   t.after(() => {
     toast.hide(); ipc.removeAllListeners(); t.mock.timers.reset();
     for (const key of keys) { if (previous.get(key)) require.cache[key] = previous.get(key); else delete require.cache[key]; }
@@ -61,7 +62,7 @@ function fixture(t, { loaded = true } = {}) {
   const generation = () => current().sent[current().sent.length - 1][1].toastGeneration;
   const ready = (value = generation(), sender = current().webContents) => ipc.emit("incoming-call-toast-ready", { sender }, value);
   const action = (value, token = generation(), sender = current().webContents) => ipc.emit("incoming-call-action", { sender }, value, token);
-  return { toast, ipc, windows, current, generation, ready, action, notifications, actions, focused: () => focused };
+  return { toast, ipc, windows, current, generation, ready, action, notifications, actions, focused: () => focused, fallbackMetas };
 }
 test("cancel before ready cannot display an ended call", (t) => {
   const f = fixture(t); f.toast.show({ caller: "Synthetic" }); const gen = f.generation(); f.toast.hide(); f.ready(gen);
@@ -139,6 +140,43 @@ test("preload echoes call generations for readiness and user actions", () => {
   assert.deepEqual(sent, [["incoming-call-toast-ready", 8], ["incoming-call-action", "DECLINE", 8]]);
 });
 
+
+test("T-08: fallback-notification click receives the call's originating-profile meta", (t) => {
+  const f = fixture(t, { loaded: false });
+  f.toast.show({ caller: "acct-two" }, { originatingProfileId: "profile-two" });
+  t.mock.timers.tick(5000);
+  assert.equal(f.notifications.length, 1);
+  f.notifications[0].emit("click");
+  assert.equal(f.focused(), 1);
+  assert.deepEqual(f.fallbackMetas, [{ originatingProfileId: "profile-two" }]);
+});
+
+test("T-08: fallback-notification meta is snapshotted — later overriding call cannot repoint the click", (t) => {
+  const f = fixture(t, { loaded: false });
+  f.toast.show({ caller: "acct-one" }, { originatingProfileId: "profile-one" });
+  t.mock.timers.tick(5000);
+  assert.equal(f.notifications.length, 1);
+  // A new call from a different profile arrives BEFORE the user clicks the fallback.
+  f.toast.show({ caller: "acct-two" }, { originatingProfileId: "profile-two" });
+  // Click the original notification; it must still route to profile-one.
+  f.notifications[0].emit("click");
+  // The first notification is tied to the first call and that generation moved on,
+  // so the guard rejects it. This asserts the safety behavior, not routing.
+  assert.equal(f.fallbackMetas.length, 0);
+  // Drive the second call through to a fresh fallback, confirm meta is profile-two.
+  t.mock.timers.tick(5000);
+  const latest = f.notifications[f.notifications.length - 1];
+  latest.emit("click");
+  assert.deepEqual(f.fallbackMetas, [{ originatingProfileId: "profile-two" }]);
+});
+
+test("T-08: show() without meta still produces an empty-object meta on fallback click", (t) => {
+  const f = fixture(t, { loaded: false });
+  f.toast.show({}); // no meta — single-account path
+  t.mock.timers.tick(5000);
+  f.notifications[0].emit("click");
+  assert.deepEqual(f.fallbackMetas, [{}]);
+});
 
 test("later call retries a capped helper after cooldown without an aborted-load alert", (t) => {
   const f = fixture(t); f.toast.show({});
