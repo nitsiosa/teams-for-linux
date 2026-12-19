@@ -19,16 +19,21 @@ class CommandLineManager {
     // warn for any required token it omits.
     if (app.commandLine.hasSwitch("disable-features")) {
       const disabledFeatures = new Set(app.commandLine.getSwitchValue("disable-features").split(","));
+      // The following messages are advisory, not error conditions: the user may
+      // have intentionally omitted either token (e.g. they want system media
+      // keys to pass through to Teams, or they accept the sandbox GTK theme
+      // fallback on their distribution). Logged at info level so startup logs
+      // stay clean for intentional configurations.
       if (!disabledFeatures.has("HardwareMediaKeyHandling")) {
-        console.warn(
-          "disable-features switch already set without HardwareMediaKeyHandling. " +
+        console.info(
+          "[startup] disable-features set without HardwareMediaKeyHandling; " +
           "Teams media controls may conflict with system media key handling."
         );
       }
       if (process.platform === "linux" && !disabledFeatures.has("UsePortalAccentColor")) {
-        console.warn(
-          "disable-features switch already set without UsePortalAccentColor. " +
-          "The app may follow a sandbox GTK theme instead of the operating system theme."
+        console.info(
+          "[startup] disable-features set without UsePortalAccentColor; " +
+          "the app may follow a sandbox GTK theme instead of the operating system theme."
         );
       }
     } else if (process.platform === "linux") {
